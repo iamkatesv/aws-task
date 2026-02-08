@@ -1,0 +1,45 @@
+# ===== Java / Gradle =====
+.gradle/
+build/
+out/
+target/
+
+# Gradle wrapper cache (keep wrapper scripts, ignore downloads)
+!gradle/wrapper/gradle-wrapper.jar
+.gradle-cache/
+
+# ===== IntelliJ IDEA =====
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# ===== OS junk =====
+.DS_Store
+Thumbs.db
+
+# ===== Logs =====
+*.log
+
+# ===== Env / secrets =====
+.env
+.env.*
+*.pem
+*.key
+
+# ===== AWS / local creds =====
+.aws/
+**/application-local.yml
+**/application-local.properties
+
+# ===== Node / misc (just in case) =====
+node_modules/
+
+# ===== Coverage =====
+coverage/
+*.exec
+
+# ===== Temporary files =====
+*.tmp
+*.swp
+*.swo
