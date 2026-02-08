@@ -1,0 +1,9 @@
+rootProject.name = 'async-jobs-kat'
+include('api-handler', 'worker')
+
+
+dependencyResolutionManagement {
+    repositories {
+        mavenCentral()
+    }
+}
