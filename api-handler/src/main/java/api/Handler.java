@@ -25,7 +25,6 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
   private static final SqsClient SQS = SqsClient.create();
   private static final SsmClient SSM = SsmClient.create();
 
-  // Cached config (loaded once per warm container)
   private static volatile String TABLE_NAME;
   private static volatile String QUEUE_URL;
 
@@ -41,14 +40,12 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
         return text(200, "OK");
       }
 
-      // Ensure config available for /jobs endpoints
       loadConfigIfNeeded();
 
       if ("POST".equals(method) && "/jobs".equals(path)) {
         return handleCreateJob(event);
       }
 
-      // Route: GET /jobs/{jobId}
       if ("GET".equals(method) && path != null && path.startsWith("/jobs/")) {
         String jobId = path.substring("/jobs/".length());
         if (jobId.isBlank()) {
@@ -59,7 +56,6 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
 
       return json(404, "{\"message\":\"Not Found\"}");
     } catch (Exception e) {
-      // Log full error; API Gateway will show 500 otherwise
       context.getLogger()
           .log("ERROR: " + e + "\n");
       for (StackTraceElement ste : e.getStackTrace()) {
@@ -80,8 +76,6 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
     String now = Instant.now()
         .toString();
 
-    // 1) Try to create idempotency mapping item (conditional)
-    // If it already exists, return the previously mapped jobId and DO NOT enqueue again.
     String mappingId = idemPk(idempotencyKey);
 
     String newJobId = UUID.randomUUID()
@@ -101,7 +95,6 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
           .conditionExpression("attribute_not_exists(jobId)")
           .build());
     } catch (software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException alreadyExists) {
-      // mapping exists -> read and return mapped jobId
       var existing = DDB.getItem(GetItemRequest.builder()
           .tableName(TABLE_NAME)
           .key(Map.of("jobId", AttributeValue.fromS(mappingId)))
@@ -110,13 +103,11 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
 
       String mapped = existing.item() == null ? null : s(existing.item(), "mappedJobId");
       if (mapped == null) {
-        // Very rare (corrupt mapping). Fail loudly.
         return json(500, "{\"message\":\"Idempotency mapping exists but is invalid\"}");
       }
       return json(202, "{\"jobId\":\"" + mapped + "\"}");
     }
 
-    // 2) Create the real job item (PENDING)
     Map<String, AttributeValue> jobItem = Map.of(
         "jobId", AttributeValue.fromS(newJobId),
         "status", AttributeValue.fromS("PENDING"),
@@ -130,7 +121,6 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
         .item(jobItem)
         .build());
 
-    // 3) Enqueue exactly once
     String msg = "{\"jobId\":\"" + newJobId + "\",\"payload\":" + safeJson(body) + "}";
     SQS.sendMessage(SendMessageRequest.builder()
         .queueUrl(QUEUE_URL)
@@ -212,13 +202,11 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
         .build();
   }
 
-  // If body is empty, treat payload as null; if body is already JSON, pass through.
   private static String safeJson(String body) {
     String b = body == null ? "" : body.trim();
     if (b.isEmpty()) {
       return "null";
     }
-    // assume it's valid JSON; your client should send JSON
     return b;
   }
 
@@ -249,7 +237,6 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
     if (event.getHeaders() == null) {
       return null;
     }
-    // headers can come in different casing
     String v = event.getHeaders()
         .get(name);
     if (v != null) {

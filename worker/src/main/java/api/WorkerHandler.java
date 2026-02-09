@@ -41,13 +41,10 @@ public class WorkerHandler implements RequestHandler<SQSEvent, Void> {
       String startedAt = Instant.now()
           .toString();
 
-      // 1) Mark PROCESSING (+ startedAt, attemptCount++)
       updateToProcessing(jobId, startedAt);
 
-      // 2) Sleep 2–8 sec so you can observe state changes
       sleepSeconds(2 + RND.nextInt(7));
 
-      // 3) Decide failure mode
       boolean failAlways = body.contains("\"failMode\"") && body.contains("always");
 
       try {
@@ -55,13 +52,11 @@ public class WorkerHandler implements RequestHandler<SQSEvent, Void> {
           throw new RuntimeException("Forced failure (failMode=always)");
         }
 
-        // 10–20% random failure
         boolean shouldFail = RND.nextInt(100) < 15;
         if (shouldFail) {
           throw new RuntimeException("Random failure (simulated)");
         }
 
-        // 4) Success
         long duration = System.currentTimeMillis() - startMs;
         updateFinal(jobId, "SUCCEEDED", startedAt, duration, null);
         context.getLogger()
@@ -69,16 +64,14 @@ public class WorkerHandler implements RequestHandler<SQSEvent, Void> {
       } catch (RuntimeException e) {
         long duration = System.currentTimeMillis() - startMs;
 
-        // Best-effort: mark FAILED in DynamoDB, then throw to trigger retry/DLQ
         try {
           updateFinal(jobId, "FAILED", startedAt, duration, e.getMessage());
         } catch (Exception ignored) {
-          // ignore secondary failures; we still throw to let DLQ do its job
         }
 
         context.getLogger()
             .log("Job " + jobId + " FAILED: " + e.getMessage() + "\n");
-        throw e; // IMPORTANT: this triggers retry and eventually DLQ
+        throw e;
       }
     }
     return null;
@@ -104,7 +97,6 @@ public class WorkerHandler implements RequestHandler<SQSEvent, Void> {
     String finishedAt = Instant.now()
         .toString();
 
-    // set finishedAt/duration/errorMessage when present
     String expr = "SET #s = :status, finishedAt = :finishedAt, durationMs = :durationMs, updatedAt = :u";
     var values = new java.util.HashMap<String, AttributeValue>();
     values.put(":status", AttributeValue.fromS(status));
@@ -145,7 +137,6 @@ public class WorkerHandler implements RequestHandler<SQSEvent, Void> {
         .value();
   }
 
-  // super tiny JSON extractor (good enough for {"jobId":"..."} in our own message)
   private static String extractString(String json, String key) {
     if (json == null) {
       return null;
