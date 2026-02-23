@@ -1,0 +1,3 @@
+#!/bin/sh
+export JAVA_TOOL_OPTIONS="$JAVA_TOOL_OPTIONS -javaagent:/opt/otel/opentelemetry-javaagent.jar"
+exec "$@"

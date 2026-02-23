@@ -3,20 +3,21 @@ package api;
 import com.amazonaws.services.lambda.runtime.Context;
 import com.amazonaws.services.lambda.runtime.RequestHandler;
 import com.amazonaws.services.lambda.runtime.events.SQSEvent;
+import com.amazonaws.xray.AWSXRay;
+import com.amazonaws.xray.entities.Subsegment;
+import io.opentelemetry.api.trace.Span;
+import java.security.SecureRandom;
+import java.time.Instant;
+import java.util.Map;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
 import software.amazon.awssdk.services.ssm.SsmClient;
 import software.amazon.awssdk.services.ssm.model.GetParameterRequest;
 
-import java.security.SecureRandom;
-import java.time.Instant;
-import java.util.Map;
-
 public class WorkerHandler implements RequestHandler<SQSEvent, Void> {
 
-  private static final String APP_PREFIX = env("APP_PREFIX", "async-jobs-kat");
-
+  private static final String TABLE_NAME_PARAM = env("SSM_TABLE_NAME_PARAM", null);
   private static final DynamoDbClient DDB = DynamoDbClient.create();
   private static final SsmClient SSM = SsmClient.create();
 
@@ -34,9 +35,10 @@ public class WorkerHandler implements RequestHandler<SQSEvent, Void> {
       if (jobId == null || jobId.isBlank()) {
         context.getLogger()
             .log("Missing jobId in message: " + body + "\n");
-        continue; // don't throw, otherwise we poison the queue with garbage
+        continue;
       }
-
+      Span.current().setAttribute("job.id", jobId);
+      xrayAnnotateJobId(context, jobId);
       long startMs = System.currentTimeMillis();
       String startedAt = Instant.now()
           .toString();
@@ -124,7 +126,10 @@ public class WorkerHandler implements RequestHandler<SQSEvent, Void> {
     }
     synchronized (WorkerHandler.class) {
       if (TABLE_NAME == null) {
-        TABLE_NAME = getParam("/" + APP_PREFIX + "/config/tableName");
+        if (TABLE_NAME_PARAM == null || TABLE_NAME_PARAM.isBlank()) {
+          throw new IllegalStateException("Missing env var SSM_TABLE_NAME_PARAM");
+        }
+        TABLE_NAME = getParam(TABLE_NAME_PARAM);
       }
     }
   }
@@ -167,4 +172,18 @@ public class WorkerHandler implements RequestHandler<SQSEvent, Void> {
     String v = System.getenv(name);
     return (v == null || v.isBlank()) ? def : v;
   }
+
+  private static void xrayAnnotateJobId(Context context, String jobId) {
+    try {
+      Subsegment sub = AWSXRay.beginSubsegment("job-annotate");
+      sub.putAnnotation("jobId", jobId);
+      context.getLogger().log("XRAY subsegment annotated jobId=" + jobId + "\n");
+    } catch (Throwable t) {
+      context.getLogger().log("XRAY subsegment FAILED: " + t + "\n");
+    } finally {
+      try { AWSXRay.endSubsegment(); } catch (Throwable ignored) {}
+    }
+  }
+
+
 }

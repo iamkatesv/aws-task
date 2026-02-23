@@ -1,0 +1,228 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Async Job API - SAM stack (Task 2)
+
+Globals:
+  Function:
+    Runtime: java21
+    Timeout: 30
+    MemorySize: 512
+    Tracing: Active
+    Environment:
+      Variables:
+        ENV: !Ref Environment
+        SSM_TABLE_NAME_PARAM: !Sub "/app/${Environment}/config/tableName"
+        SSM_QUEUE_URL_PARAM: !Sub "/app/${Environment}/config/queueUrl"
+        SSM_DLQ_URL_PARAM: !Sub "/app/${Environment}/config/dlqUrl"
+        SSM_LOG_LEVEL_PARAM: !Sub "/app/${Environment}/config/logLevel"
+        SSM_FAIL_RATE_PARAM: !Sub "/app/${Environment}/config/failRate"
+        AWS_LAMBDA_EXEC_WRAPPER: /opt/otel/otel-wrapper
+        OTEL_TRACES_EXPORTER: xray
+        OTEL_METRICS_EXPORTER: none
+        OTEL_LOGS_EXPORTER: none
+        OTEL_PROPAGATORS: tracecontext,baggage,xray
+        OTEL_RESOURCE_ATTRIBUTES: !Sub "deployment.environment=${Environment}"
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+
+  FailRate:
+    Type: Number
+    Default: 0.15
+    MinValue: 0
+    MaxValue: 1
+
+  LogLevel:
+    Type: String
+    Default: INFO
+    AllowedValues: [ TRACE, DEBUG, INFO, WARN, ERROR ]
+
+Resources:
+  JobsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "async-jobs-${Environment}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: jobId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: jobId
+          KeyType: HASH
+
+  JobsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "async-jobs-dlq-${Environment}"
+      MessageRetentionPeriod: 1209600
+
+  JobsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "async-jobs-${Environment}"
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt JobsDLQ.Arn
+        maxReceiveCount: 3
+
+  SsmTableName:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/app/${Environment}/config/tableName"
+      Type: String
+      Value: !Ref JobsTable
+
+  SsmQueueUrl:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/app/${Environment}/config/queueUrl"
+      Type: String
+      Value: !Ref JobsQueue
+
+  SsmDlqUrl:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/app/${Environment}/config/dlqUrl"
+      Type: String
+      Value: !Ref JobsDLQ
+
+  SsmLogLevel:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/app/${Environment}/config/logLevel"
+      Type: String
+      Value: !Ref LogLevel
+
+  SsmFailRate:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/app/${Environment}/config/failRate"
+      Type: String
+      Value: !Ref FailRate
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref Environment
+
+  ApiHandlerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "async-api-handler-${Environment}"
+      CodeUri: api-handler/
+      Handler: api.Handler::handleRequest
+      Events:
+        PostJobs:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /jobs
+            Method: POST
+        GetJob:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /jobs/{jobId}
+            Method: GET
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /health
+            Method: GET
+      Policies:
+        - Statement:
+            - Sid: SsmReadConfig
+              Effect: Allow
+              Action: [ ssm:GetParameter, ssm:GetParameters ]
+              Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/app/${Environment}/config/*"
+            - Sid: DynamoReadWrite
+              Effect: Allow
+              Action: [ dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem ]
+              Resource: !GetAtt JobsTable.Arn
+            - Sid: SqsSend
+              Effect: Allow
+              Action: [ sqs:SendMessage ]
+              Resource: !GetAtt JobsQueue.Arn
+      Layers:
+        - !Ref OtelJavaAgentLayer
+
+  WorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "async-worker-${Environment}"
+      CodeUri: worker/
+      Handler: api.WorkerHandler::handleRequest
+      Events:
+        JobsFromQueue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt JobsQueue.Arn
+            BatchSize: 5
+            MaximumBatchingWindowInSeconds: 5
+      Policies:
+        - Statement:
+            - Sid: SsmReadConfig
+              Effect: Allow
+              Action: [ ssm:GetParameter, ssm:GetParameters ]
+              Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/app/${Environment}/config/*"
+            - Sid: DynamoUpdate
+              Effect: Allow
+              Action: [ dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:PutItem ]
+              Resource: !GetAtt JobsTable.Arn
+      Layers:
+        - !Ref OtelJavaAgentLayer
+
+  WorkerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "async-worker-errors-${Environment}"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref WorkerFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  DlqMessagesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "async-dlq-visible-${Environment}"
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt JobsDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  OtelJavaAgentLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "otel-javaagent-${Environment}"
+      Description: OpenTelemetry javaagent + wrapper
+      ContentUri: layers/otel-javaagent/
+      CompatibleRuntimes: [ java21 ]
+      RetentionPolicy: Retain
+Outputs:
+  ApiBaseUrl:
+    Description: Base URL for HTTP API stage
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}"
+  JobsTableName:
+    Value: !Ref JobsTable
+  JobsQueueUrl:
+    Value: !Ref JobsQueue
+  JobsDlqUrl:
+    Value: !Ref JobsDLQ
+
+

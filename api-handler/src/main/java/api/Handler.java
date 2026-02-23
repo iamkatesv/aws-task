@@ -4,6 +4,12 @@ import com.amazonaws.services.lambda.runtime.Context;
 import com.amazonaws.services.lambda.runtime.RequestHandler;
 import com.amazonaws.services.lambda.runtime.events.APIGatewayV2HTTPEvent;
 import com.amazonaws.services.lambda.runtime.events.APIGatewayV2HTTPResponse;
+import com.amazonaws.xray.AWSXRay;
+import com.amazonaws.xray.entities.Subsegment;
+import io.opentelemetry.api.trace.Span;
+import java.time.Instant;
+import java.util.Map;
+import java.util.UUID;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
@@ -13,14 +19,10 @@ import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
 import software.amazon.awssdk.services.ssm.SsmClient;
 import software.amazon.awssdk.services.ssm.model.GetParameterRequest;
 
-import java.time.Instant;
-import java.util.Map;
-import java.util.UUID;
-
 public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGatewayV2HTTPResponse> {
 
-  private static final String APP_PREFIX = env("APP_PREFIX", "async-jobs-kat");
-
+  private static final String TABLE_NAME_PARAM = env("SSM_TABLE_NAME_PARAM", null);
+  private static final String QUEUE_URL_PARAM = env("SSM_QUEUE_URL_PARAM", null);
   private static final DynamoDbClient DDB = DynamoDbClient.create();
   private static final SqsClient SQS = SqsClient.create();
   private static final SsmClient SSM = SsmClient.create();
@@ -31,7 +33,7 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
   @Override
   public APIGatewayV2HTTPResponse handleRequest(APIGatewayV2HTTPEvent event, Context context) {
     try {
-      String path = event.getRawPath();
+      String path = normalizePath(event.getRawPath());
       String method = event.getRequestContext()
           .getHttp()
           .getMethod();
@@ -43,7 +45,7 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
       loadConfigIfNeeded();
 
       if ("POST".equals(method) && "/jobs".equals(path)) {
-        return handleCreateJob(event);
+        return handleCreateJob(event, context);
       }
 
       if ("GET".equals(method) && path != null && path.startsWith("/jobs/")) {
@@ -66,7 +68,7 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
     }
   }
 
-  private APIGatewayV2HTTPResponse handleCreateJob(APIGatewayV2HTTPEvent event) {
+  private APIGatewayV2HTTPResponse handleCreateJob(APIGatewayV2HTTPEvent event, Context context) {
     String idempotencyKey = getHeader(event, "Idempotency-Key");
     if (idempotencyKey == null || idempotencyKey.isBlank()) {
       return json(400, "{\"message\":\"Missing Idempotency-Key header\"}");
@@ -80,7 +82,8 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
 
     String newJobId = UUID.randomUUID()
         .toString();
-
+    Span.current().setAttribute("job.id", newJobId);
+    xrayAnnotateJobId(context, newJobId);
     Map<String, AttributeValue> mappingItem = Map.of(
         "jobId", AttributeValue.fromS(mappingId),
         "mappedJobId", AttributeValue.fromS(newJobId),
@@ -131,6 +134,8 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
   }
 
   private APIGatewayV2HTTPResponse handleGetJob(String jobId) {
+    io.opentelemetry.api.trace.Span.current()
+        .setAttribute("job.id", jobId);
     var resp = DDB.getItem(GetItemRequest.builder()
         .tableName(TABLE_NAME)
         .key(Map.of("jobId", AttributeValue.fromS(jobId)))
@@ -151,14 +156,14 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
     String errorMessage = s(item, "errorMessage");
 
     String out = "{"
-        + "\"jobId\":\"" + jobId + "\","
-        + "\"status\":\"" + nullSafe(status) + "\","
-        + "\"createdAt\":\"" + nullSafe(createdAt) + "\","
-        + "\"updatedAt\":\"" + nullSafe(updatedAt) + "\","
-        + "\"startedAt\":" + jsonOrNull(startedAt) + ","
-        + "\"finishedAt\":" + jsonOrNull(finishedAt) + ","
-        + "\"errorMessage\":" + jsonOrNull(errorMessage)
-        + "}";
+                 + "\"jobId\":\"" + jobId + "\","
+                 + "\"status\":\"" + nullSafe(status) + "\","
+                 + "\"createdAt\":\"" + nullSafe(createdAt) + "\","
+                 + "\"updatedAt\":\"" + nullSafe(updatedAt) + "\","
+                 + "\"startedAt\":" + jsonOrNull(startedAt) + ","
+                 + "\"finishedAt\":" + jsonOrNull(finishedAt) + ","
+                 + "\"errorMessage\":" + jsonOrNull(errorMessage)
+                 + "}";
 
     return json(200, out);
   }
@@ -170,10 +175,16 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
 
     synchronized (Handler.class) {
       if (TABLE_NAME == null) {
-        TABLE_NAME = getParam("/" + APP_PREFIX + "/config/tableName");
+        if (TABLE_NAME_PARAM == null || TABLE_NAME_PARAM.isBlank()) {
+          throw new IllegalStateException("Missing env var SSM_TABLE_NAME_PARAM");
+        }
+        TABLE_NAME = getParam(TABLE_NAME_PARAM);
       }
       if (QUEUE_URL == null) {
-        QUEUE_URL = getParam("/" + APP_PREFIX + "/config/queueUrl");
+        if (QUEUE_URL_PARAM == null || QUEUE_URL_PARAM.isBlank()) {
+          throw new IllegalStateException("Missing env var SSM_QUEUE_URL_PARAM");
+        }
+        QUEUE_URL = getParam(QUEUE_URL_PARAM);
       }
     }
   }
@@ -254,5 +265,35 @@ public class Handler implements RequestHandler<APIGatewayV2HTTPEvent, APIGateway
   private static String idemPk(String idempotencyKey) {
     return "IDEMP#" + idempotencyKey;
   }
+
+  private static String normalizePath(String rawPath) {
+    if (rawPath == null) {
+      return null;
+    }
+
+    String stage = env("ENV", "dev");
+    String prefix = "/" + stage;
+
+    if (rawPath.equals(prefix)) {
+      return "/";
+    }
+    if (rawPath.startsWith(prefix + "/")) {
+      return rawPath.substring(prefix.length());
+    }
+    return rawPath;
+  }
+
+  private static void xrayAnnotateJobId(Context context, String jobId) {
+    try {
+      Subsegment sub = AWSXRay.beginSubsegment("job-annotate");
+      sub.putAnnotation("jobId", jobId);
+      context.getLogger().log("XRAY subsegment annotated jobId=" + jobId + "\n");
+    } catch (Throwable t) {
+      context.getLogger().log("XRAY subsegment FAILED: " + t + "\n");
+    } finally {
+      try { AWSXRay.endSubsegment(); } catch (Throwable ignored) {}
+    }
+  }
+
 
 }
