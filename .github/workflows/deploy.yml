@@ -33,6 +33,12 @@ jobs:
       - name: Setup AWS SAM
         uses: aws-actions/setup-sam@v2
 
+      - name: Debug GitHub context
+        run: |
+          echo "repo=${{ github.repository }}"
+          echo "ref=${{ github.ref }}"
+          echo "workflow_ref=${{ github.workflow_ref }}"
+
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
         with:
