@@ -17,11 +17,16 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+          cache: gradle
 
       - name: Build & test
         run: ./gradlew clean test
 
-      - name: Build Lambda artifacts
-        run: |
-          ./gradlew :api-handler:shadowJar
-          ./gradlew :worker:shadowJar
+      - name: Setup AWS SAM
+        uses: aws-actions/setup-sam@v2
+
+      - name: SAM validate
+        run: sam validate
+
+      - name: SAM build
+        run: sam build

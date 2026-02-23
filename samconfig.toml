@@ -1,0 +1,13 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "async-job-api-dev"
+resolve_s3 = true
+s3_prefix = "async-job-api-dev"
+region = "eu-north-1"
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "Environment=\"dev\" FailRate=\"0.15\" LogLevel=\"INFO\""
+image_repositories = []
+
+[default.global.parameters]
+region = "eu-north-1"

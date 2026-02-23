@@ -4,9 +4,17 @@ on:
   push:
     branches: [ main ]
 
+permissions:
+  id-token: write
+  contents: read
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
+
+    env:
+      AWS_REGION: eu-north-1
+      STACK_NAME: async-job-api-dev
 
     steps:
       - name: Checkout
@@ -17,35 +25,48 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+          cache: gradle
 
       - name: Build & test
         run: ./gradlew clean test
 
-      - name: Build Lambda artifacts
-        run: |
-          ./gradlew :api-handler:shadowJar
-          ./gradlew :worker:shadowJar
+      - name: Setup AWS SAM
+        uses: aws-actions/setup-sam@v2
 
-      - name: Configure AWS credentials
+      - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ secrets.AWS_REGION }}
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
 
-      - name: Deploy api-handler Lambda
-        run: |
-          aws lambda update-function-code \
-            --function-name "${{ secrets.LAMBDA_API_HANDLER_NAME }}" \
-            --zip-file fileb://api-handler/build/libs/api-handler-all.jar
+      - name: SAM validate
+        run: sam validate
 
-      - name: Deploy worker Lambda
+      - name: SAM build
+        run: sam build
+
+      - name: SAM deploy (infra + code)
         run: |
-          aws lambda update-function-code \
-            --function-name "${{ secrets.LAMBDA_WORKER_NAME }}" \
-            --zip-file fileb://worker/build/libs/worker-all.jar
+          sam deploy \
+            --stack-name "$STACK_NAME" \
+            --region "$AWS_REGION" \
+            --no-confirm-changeset \
+            --no-fail-on-empty-changeset \
+            --capabilities CAPABILITY_IAM
+
+      - name: Read stack outputs
+        id: outputs
+        run: |
+          API_BASE_URL=$(aws cloudformation describe-stacks \
+            --stack-name "$STACK_NAME" \
+            --region "$AWS_REGION" \
+            --query "Stacks[0].Outputs[?OutputKey=='ApiBaseUrl'].OutputValue" \
+            --output text)
+
+          echo "API_BASE_URL=$API_BASE_URL" >> $GITHUB_ENV
+          echo "ApiBaseUrl=$API_BASE_URL" >> $GITHUB_OUTPUT
 
       - name: Post-deploy smoke test
         env:
-          API_BASE_URL: ${{ secrets.API_BASE_URL }}
+          API_BASE_URL: ${{ env.API_BASE_URL }}
         run: ./scripts/smoke-test.sh
