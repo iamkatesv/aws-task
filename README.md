@@ -1,147 +1,121 @@
-# Async Job API (AWS Console-first + CI/CD)
+# Async Job API (AWS SAM, Java 21)
 
-A minimal asynchronous job processing system built on AWS.
+Minimal asynchronous job processing system built on AWS using Lambda, SQS, DynamoDB, and API Gateway. Fully reproducible via AWS SAM and deployed using GitHub Actions with OIDC authentication.
 
-The system accepts jobs via HTTP, stores state in DynamoDB, processes jobs asynchronously via SQS + Lambda, and supports retries + DLQ. CI/CD deploys Lambda code and runs an end-to-end smoke test.
+This project demonstrates infrastructure-as-code, async processing, idempotency, observability, and CI/CD deployment.
 
 ---
 
-# 🏗 Architecture
+# Architecture
+
+High-level flow:
 
 Client  
 ↓  
 API Gateway (HTTP API)  
 ↓  
-Lambda: api-handler  
+api-handler Lambda  
 ↓  
-DynamoDB (job state)  
+DynamoDB (job created with status=PENDING)  
 ↓  
-SQS (main queue)  
+SQS queue  
 ↓  
-Lambda: worker  
-↳ retries → DLQ
+worker Lambda  
+↓  
+DynamoDB (status transitions: PROCESSING → SUCCEEDED / FAILED)  
+↓  
+DLQ (after retries exhausted)
 
 ---
 
-# 🔧 AWS Resources
+## AWS resources (created via SAM)
 
-## API Gateway (HTTP API)
+CloudFormation stack name:
 
-Routes:
-- GET /health
-- POST /jobs
-- GET /jobs/{jobId}
+async-job-api-dev
 
-Auto-deploy enabled ($default stage).
+Resources created automatically from template.yaml:
 
----
+- API Gateway HTTP API
+- Lambda function: async-api-handler-dev
+- Lambda function: async-worker-dev
+- SQS queue: async-jobs-dev
+- Dead Letter Queue: async-jobs-dlq-dev
+- DynamoDB table: async-jobs-dev
+- SSM Parameter Store config under /app/dev/config/*
+- IAM roles and least-privilege policies
+- CloudWatch alarms:
+    - async-worker-errors-dev
+    - async-dlq-visible-dev
+- X-Ray tracing enabled
 
-## Lambda: async-jobs-kat-api-handler
-
-Responsibilities:
-- Validates requests
-- Supports idempotency via DynamoDB mapping item
-- Writes initial job record (PENDING)
-- Sends message to SQS
-- Reads job status from DynamoDB
-- Loads configuration from SSM Parameter Store
-
----
-
-## Lambda: async-jobs-kat-worker
-
-Triggered by SQS.
-
-For each job:
-- Updates status → PROCESSING
-- Sleeps 2–8 seconds (observable transitions)
-- Random success (~85%) or failure (~15%)
-- Forced failure supported via "failMode":"always"
-- On exception → message retried and eventually sent to DLQ
+No manual AWS console setup is required except initial GitHub OIDC role creation.
 
 ---
 
-## DynamoDB Table: async-jobs-kat-jobs
+# API Endpoints
 
-Partition key: jobId
+Base URL is available in CloudFormation Outputs as ApiBaseUrl.
 
-Attributes:
-- status
-- createdAt
-- updatedAt
-- startedAt
-- finishedAt
-- durationMs
-- attemptCount
-- errorMessage
-- idempotencyKey (real job items)
-- mappedJobId (idempotency mapping item)
+Example:
 
-Idempotency mapping record format:
-
-jobId = IDEMP#<Idempotency-Key>
-
-Conditional write ensures the same key cannot enqueue twice.
+https://xxxx.execute-api.eu-north-1.amazonaws.com/dev
 
 ---
 
-## SQS
+## Health check
 
-- Main queue: async-jobs-kat-queue
-- DLQ: async-jobs-kat-dlq
-- Redrive policy: maxReceiveCount = 3
+GET /health
 
-DLQ ensures poison messages do not retry forever.
+Response:
 
----
+OK
 
-## SSM Parameter Store
-
-Configuration externalized via SSM:
-
-- /async-jobs-kat/config/tableName
-- /async-jobs-kat/config/queueUrl
-
-This keeps infrastructure config separate from code.
+Used for smoke tests and monitoring.
 
 ---
 
-## CloudWatch
+## Submit job
 
-- Logs for both Lambdas
-- Alarm: Worker error rate
-- Alarm: DLQ message count > 0
+POST /jobs
 
----
+Headers:
 
-# 🚀 API Usage
+Content-Type: application/json  
+Idempotency-Key: unique-key
 
-## Health Check
+Body example:
 
-curl <API_BASE_URL>/health
-
----
-
-## Submit Job
-
-curl -X POST <API_BASE_URL>/jobs \
--H "content-type: application/json" \
--H "Idempotency-Key: test-1" \
--d '{"payload":{"hello":"world"}}'
+{"hello":"world"}
 
 Response:
 
 {
-"jobId": "..."
+"jobId": "uuid"
 }
+
+Returns immediately (HTTP 202 Accepted). Job is processed asynchronously.
 
 ---
 
-## Get Job Status
+## Get job status
 
-curl <API_BASE_URL>/jobs/<jobId>
+GET /jobs/{jobId}
+
+Response example:
+
+{
+"jobId": "uuid",
+"status": "SUCCEEDED",
+"createdAt": "...",
+"updatedAt": "...",
+"startedAt": "...",
+"finishedAt": "...",
+"errorMessage": null
+}
 
 Possible statuses:
+
 - PENDING
 - PROCESSING
 - SUCCEEDED
@@ -149,60 +123,277 @@ Possible statuses:
 
 ---
 
-## Forced Failure (DLQ Test)
+# Job Processing Behavior
 
-curl -X POST <API_BASE_URL>/jobs \
--H "content-type: application/json" \
--H "Idempotency-Key: poison-1" \
--d '{"failMode":"always","payload":{"boom":true}}'
+Worker Lambda:
 
-After retries, the message appears in the DLQ.
+- Triggered by SQS
+- Updates job status transitions in DynamoDB
+- Simulates processing delay (2–8 seconds)
+- Random failure rate (configurable)
+- Supports forced failure mode: {"failMode":"always"}
 
----
-
-# 🔁 CI/CD
-
-## CI (Pull Requests)
-
-- Builds both Lambda modules
-- Runs tests
-- Produces artifacts
-
-## Deploy (Push to main)
-
-- Builds + tests
-- Updates both Lambda functions via aws lambda update-function-code
-- Executes post-deploy smoke test:
-    - Calls /health
-    - Submits job
-    - Polls until terminal state
-
-Authentication:
-- AWS credentials stored in GitHub Secrets
-- OIDC recommended for production environments
+Used to test DLQ and retry behavior.
 
 ---
 
-# 🛠 Troubleshooting
+# Configuration
 
-## Where are logs?
+Configuration stored in AWS SSM Parameter Store:
 
-CloudWatch log groups:
-- /aws/lambda/async-jobs-kat-api-handler
-- /aws/lambda/async-jobs-kat-worker
+/app/dev/config/tableName  
+/app/dev/config/queueUrl  
+/app/dev/config/logLevel  
+/app/dev/config/failRate
 
----
-
-## Job stuck in PENDING?
-
-Check:
-1. SQS queue metrics
-2. Worker Lambda invocation metrics
-3. Event source mapping status
-4. Worker logs in CloudWatch
+Lambdas read configuration dynamically. No hardcoded resource names in code.
 
 ---
 
-## Verify DLQ Behavior
+# Local build
 
-SQS → async-jobs-kat-dlq → Poll for messages.
+Requirements:
+
+- Java 21
+- Gradle
+- AWS SAM CLI
+
+Build project:
+
+./gradlew clean test  
+sam validate  
+sam build
+
+---
+
+# Deployment
+
+Deploy infrastructure and code:
+
+sam deploy \
+--stack-name async-job-api-dev \
+--region eu-north-1 \
+--capabilities CAPABILITY_IAM \
+--no-confirm-changeset \
+--no-fail-on-empty-changeset
+
+SAM creates or updates all AWS resources.
+
+---
+
+# CI/CD
+
+GitHub Actions workflows automate build and deployment.
+
+## CI workflow (.github/workflows/ci.yml)
+
+Runs on pull request.
+
+Steps:
+
+- Checkout code
+- Run tests
+- Validate SAM template
+- Build SAM artifacts
+
+Ensures build is reproducible.
+
+## Deploy workflow (.github/workflows/deploy.yml)
+
+Runs on push to main branch.
+
+Steps:
+
+- Assume AWS role via GitHub OIDC
+- Validate SAM template
+- Build SAM artifacts
+- Deploy stack using SAM
+- Read stack outputs
+- Run smoke test
+
+Authentication uses AWS_DEPLOY_ROLE_ARN. No static AWS keys used.
+
+---
+
+# Smoke Test
+
+Run manually:
+
+export API_BASE_URL="https://xxxx.execute-api.eu-north-1.amazonaws.com/dev"  
+./scripts/smoke-test.sh
+
+Test performs:
+
+- health check
+- job submission
+- polling job status until completion
+
+---
+
+# Helper Scripts
+
+Scripts located in scripts/
+
+Available scripts:
+
+Submit job:  
+./scripts/submit-job.sh
+
+Poll job status:  
+./scripts/poll-job.sh <jobId>
+
+Send poison job (forces DLQ):  
+./scripts/send-poison-job.sh
+
+Smoke test:  
+./scripts/smoke-test.sh
+
+---
+
+# Observability
+
+## CloudWatch Logs
+
+Log groups:
+
+/aws/lambda/async-api-handler-dev  
+/aws/lambda/async-worker-dev
+
+Logs include:
+
+- jobId
+- status transitions
+- errors
+- processing duration
+
+---
+
+## CloudWatch Alarms
+
+Configured alarms:
+
+Worker errors: async-worker-errors-dev  
+DLQ messages: async-dlq-visible-dev
+
+Triggers when DLQ contains messages.
+
+---
+
+## X-Ray Tracing
+
+Tracing enabled for both Lambdas.
+
+Trace shows:
+
+- API request execution
+- worker execution
+- DynamoDB operations
+- SQS operations
+- execution timing
+
+Trace helps debug job processing end-to-end.
+
+---
+
+# DLQ Behavior
+
+Failed jobs retry automatically.
+
+After retry limit exceeded:
+
+- message moves to DLQ
+- CloudWatch alarm triggers
+
+Inspect DLQ:
+
+aws sqs receive-message --queue-url <DLQ_URL>
+
+---
+
+# Troubleshooting
+
+Job stuck in PENDING:
+
+- check worker logs
+- check SQS queue depth
+- check worker error alarm
+
+Job failed:
+
+- inspect worker logs
+- inspect errorMessage in DynamoDB
+
+DLQ growing:
+
+- inspect DLQ messages
+- inspect worker Lambda errors
+
+Deployment failed:
+
+- inspect GitHub Actions logs
+- inspect CloudFormation events
+
+---
+
+# Migration from Task 1 (Console Setup)
+
+Task 1 created resources manually via AWS Console.
+
+Task 2 replaces them with SAM-managed infrastructure.
+
+All required resources now managed by CloudFormation stack async-job-api-dev.
+
+Old console-created resources should be removed to avoid duplication.
+
+---
+
+# Tech Stack
+
+Java 21  
+AWS Lambda  
+AWS SAM  
+API Gateway HTTP API  
+Amazon SQS + DLQ  
+Amazon DynamoDB  
+AWS Systems Manager Parameter Store  
+AWS CloudWatch  
+AWS X-Ray  
+GitHub Actions (OIDC authentication)
+
+---
+
+# Demo Checklist
+
+Deploy system via GitHub Actions  
+Call /health endpoint  
+Submit job and observe jobId  
+Show DynamoDB status transitions  
+Show worker logs processing job  
+Send forced-failure job  
+Show DLQ message and alarm  
+Show X-Ray trace  
+Explain CI/CD deploy process
+
+---
+
+# Project Structure
+
+api-handler/        API Lambda  
+worker/             Worker Lambda  
+template.yaml       SAM infrastructure  
+scripts/            Helper scripts  
+.github/workflows/  CI/CD pipelines  
+docs/               Architecture and troubleshooting docs
+
+---
+
+# Summary
+
+This project demonstrates a production-style async processing system with:
+
+- fully reproducible infrastructure
+- async queue-based processing
+- idempotent job creation
+- DLQ and retry handling
+- distributed tracing
+- automated CI/CD deployment via GitHub Actions
